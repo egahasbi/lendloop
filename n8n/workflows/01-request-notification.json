@@ -1,0 +1,158 @@
+{
+  "id": "lendloop-request-notification",
+  "name": "LendLoop — 01 Request & Loan Status Notifications",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloop-error-handler",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "Convex Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "verify-hmac",
+      "name": "Verify HMAC-SHA256 & Minimize Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = Object.fromEntries(Object.entries(item.json.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nif (secret.length < 16) {\n  throw new Error('LENDLOOP_WEBHOOK_SECRET environment variable is not configured.');\n}\nconst tsHeader = headers['x-lendloop-timestamp'] || '';\nconst sigHeader = (headers['x-lendloop-signature'] || '').toLowerCase();\nconst rawBody = typeof item.json.rawBody === 'string' ? item.json.rawBody : JSON.stringify(item.json.body || {});\nconst nowSec = Math.floor(Date.now() / 1000);\nconst ts = Number(tsHeader);\nlet verified = false;\nlet rejectReason = '';\nif (!/^\\d+$/.test(tsHeader) || Math.abs(nowSec - ts) > 300) {\n  rejectReason = 'timestamp_outside_replay_window';\n} else if (!/^sha256=[0-9a-f]{64}$/.test(sigHeader)) {\n  rejectReason = 'malformed_signature';\n} else {\n  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\n  const a = Buffer.from(expected, 'utf8');\n  const b = Buffer.from(sigHeader, 'utf8');\n  verified = a.length === b.length && crypto.timingSafeEqual(a, b);\n  if (!verified) rejectReason = 'signature_mismatch';\n}\nif (!verified) {\n  return [{ json: { verified: false, rejectReason } }];\n}\nconst body = typeof item.json.body === 'object' && item.json.body !== null ? item.json.body : JSON.parse(rawBody);\n// Data minimization: forward ONLY non-PII notification fields\nconst minimalMessage = `[LendLoop] ${body.eventType}: \"${body.toolName}\" (${body.dateRange}) — recipient: ${body.recipientDisplayName}, triggered by: ${body.actorDisplayName}`;\nreturn [{\n  json: {\n    verified: true,\n    idempotencyKey: String(body.idempotencyKey || ''),\n    eventType: String(body.eventType || ''),\n    toolName: String(body.toolName || ''),\n    dateRange: String(body.dateRange || ''),\n    recipientDisplayName: String(body.recipientDisplayName || 'Neighbor'),\n    message: minimalMessage,\n    hasNotificationTarget: Boolean($env.NOTIFICATION_WEBHOOK_URL)\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-verified",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.verified }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "respond-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 440],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'Unauthorized', reason: $json.rejectReason }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "if-webhook-configured",
+      "name": "External Notification Channel Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [940, 220],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.hasNotificationTarget }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "send-notification",
+      "name": "Send Notification (Slack / Discord / Email Bridge)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 140],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.message, idempotencyKey: $json.idempotencyKey }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "mock-notification",
+      "name": "Log Mock Notification (Local Dev)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1180, 300],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const payload = $input.item.json;\nconsole.log('[LendLoop Mock Notification]', JSON.stringify({\n  idempotencyKey: payload.idempotencyKey,\n  eventType: payload.eventType,\n  recipient: payload.recipientDisplayName,\n  message: payload.message\n}));\nreturn { json: { delivered: true, channel: 'mock-log', idempotencyKey: payload.idempotencyKey } };"
+      }
+    },
+    {
+      "id": "respond-200",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1420, 220],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, idempotencyKey: $json.idempotencyKey || '' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Convex Event Webhook": {
+      "main": [[{ "node": "Verify HMAC-SHA256 & Minimize Payload", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC-SHA256 & Minimize Payload": {
+      "main": [[{ "node": "Signature Valid?", "type": "main", "index": 0 }]]
+    },
+    "Signature Valid?": {
+      "main": [
+        [{ "node": "External Notification Channel Configured?", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "External Notification Channel Configured?": {
+      "main": [
+        [{ "node": "Send Notification (Slack / Discord / Email Bridge)", "type": "main", "index": 0 }],
+        [{ "node": "Log Mock Notification (Local Dev)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Notification (Slack / Discord / Email Bridge)": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    },
+    "Log Mock Notification (Local Dev)": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    }
+  }
+}

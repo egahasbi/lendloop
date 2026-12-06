@@ -1,0 +1,208 @@
+{
+  "id": "lendloop-overdue-reminders",
+  "name": "LendLoop — 02 Daily Overdue Loan Reminders",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloop-error-handler",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "nodes": [
+    {
+      "id": "daily-schedule",
+      "name": "Daily Schedule (09:00 UTC)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "sign-get-request",
+      "name": "Sign Overdue Fetch Request (HMAC-SHA256)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst convexSiteUrl = ($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nif (secret.length < 16) throw new Error('LENDLOOP_WEBHOOK_SECRET is not configured.');\nif (!convexSiteUrl) throw new Error('CONVEX_SITE_URL is not configured.');\nconst ts = Math.floor(Date.now() / 1000);\nconst rawBody = 'GET:/api/n8n/overdue-loans';\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\nreturn [{ json: { url: `${convexSiteUrl}/api/n8n/overdue-loans`, timestamp: String(ts), signature } }];"
+      }
+    },
+    {
+      "id": "fetch-overdue",
+      "name": "Fetch Overdue Loans from Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "split-loans",
+      "name": "Expand Overdue Loans",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const data = $input.first().json;\nconst loans = Array.isArray(data.loans) ? data.loans : [];\nif (loans.length === 0) {\n  return [];\n}\nreturn loans.map((loan) => ({\n  json: {\n    loanId: String(loan.loanId),\n    idempotencyKey: String(loan.idempotencyKey),\n    toolName: String(loan.toolName),\n    borrowerDisplayName: String(loan.borrowerDisplayName || 'Neighbor'),\n    dueDate: String(loan.dueDate),\n    daysOverdue: Number(loan.daysOverdue || 1),\n    hasNotificationTarget: Boolean($env.NOTIFICATION_WEBHOOK_URL),\n    reminderMessage: `[LendLoop Reminder] Hi ${loan.borrowerDisplayName || 'Neighbor'}, \"${loan.toolName}\" was due on ${loan.dueDate} (${loan.daysOverdue} day(s) overdue). Please coordinate return with the lender.`\n  }\n}));"
+      }
+    },
+    {
+      "id": "if-notification-target",
+      "name": "External Notification Channel Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1160, 300],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.hasNotificationTarget }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "send-reminder",
+      "name": "Send Overdue Reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 200],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.reminderMessage, idempotencyKey: $json.idempotencyKey }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "log-mock-reminder",
+      "name": "Log Mock Overdue Reminder (Local Dev)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1400, 400],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const loan = $input.item.json;\nconsole.log('[LendLoop Mock Overdue Reminder]', JSON.stringify({\n  idempotencyKey: loan.idempotencyKey,\n  loanId: loan.loanId,\n  message: loan.reminderMessage\n}));\nreturn { json: loan };"
+      }
+    },
+    {
+      "id": "sign-callback",
+      "name": "Sign Idempotent Callback Payload (HMAC-SHA256)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1660, 300],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst convexSiteUrl = ($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst item = $input.item.json;\nconst callbackPayload = {\n  idempotencyKey: item.idempotencyKey,\n  loanId: item.loanId,\n  status: 'sent',\n  summary: 'Reminder sent',\n  sentAt: Date.now()\n};\nconst rawBody = JSON.stringify(callbackPayload);\nconst ts = Math.floor(Date.now() / 1000);\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\nreturn {\n  json: {\n    callbackUrl: `${convexSiteUrl}/api/n8n/reminder-callback`,\n    timestamp: String(ts),\n    signature,\n    rawBody\n  }\n};"
+      }
+    },
+    {
+      "id": "write-back-convex",
+      "name": "Write Reminder Status Back to Convex (Idempotent)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1920, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.callbackUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Schedule (09:00 UTC)": {
+      "main": [[{ "node": "Sign Overdue Fetch Request (HMAC-SHA256)", "type": "main", "index": 0 }]]
+    },
+    "Sign Overdue Fetch Request (HMAC-SHA256)": {
+      "main": [[{ "node": "Fetch Overdue Loans from Convex", "type": "main", "index": 0 }]]
+    },
+    "Fetch Overdue Loans from Convex": {
+      "main": [[{ "node": "Expand Overdue Loans", "type": "main", "index": 0 }]]
+    },
+    "Expand Overdue Loans": {
+      "main": [[{ "node": "External Notification Channel Configured?", "type": "main", "index": 0 }]]
+    },
+    "External Notification Channel Configured?": {
+      "main": [
+        [{ "node": "Send Overdue Reminder", "type": "main", "index": 0 }],
+        [{ "node": "Log Mock Overdue Reminder (Local Dev)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Overdue Reminder": {
+      "main": [[{ "node": "Sign Idempotent Callback Payload (HMAC-SHA256)", "type": "main", "index": 0 }]]
+    },
+    "Log Mock Overdue Reminder (Local Dev)": {
+      "main": [[{ "node": "Sign Idempotent Callback Payload (HMAC-SHA256)", "type": "main", "index": 0 }]]
+    },
+    "Sign Idempotent Callback Payload (HMAC-SHA256)": {
+      "main": [[{ "node": "Write Reminder Status Back to Convex (Idempotent)", "type": "main", "index": 0 }]]
+    }
+  }
+}

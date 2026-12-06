@@ -1,0 +1,80 @@
+{
+  "id": "lendloop-error-handler",
+  "name": "LendLoop — 03 Automation Error Visibility Workflow",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "error-trigger",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 300],
+      "parameters": {}
+    },
+    {
+      "id": "format-error",
+      "name": "Format Sanitized Alert (No Secrets)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const err = $input.item.json || {};\nconst workflowName = err.workflow?.name || 'Unknown workflow';\nconst executionId = err.execution?.id || 'unknown';\nconst failedNode = err.execution?.lastNodeExecuted || 'unknown';\nconst rawMsg = String(err.execution?.error?.message || 'Unspecified execution failure');\n// Redact bearer/hex secret patterns defensively before emitting alert\nconst sanitizedMessage = rawMsg.replace(/sha256=[0-9a-f]{16,}/gi, 'sha256=[REDACTED]').replace(/Bearer\\s+\\S+/gi, 'Bearer [REDACTED]').slice(0, 300);\nconst alert = {\n  service: 'lendloop-n8n',\n  workflowName,\n  executionId,\n  failedNode,\n  message: sanitizedMessage,\n  occurredAt: new Date().toISOString(),\n  hasAlertWebhook: Boolean($env.ERROR_ALERT_WEBHOOK_URL)\n};\nconsole.error('[LendLoop Automation Failure]', JSON.stringify(alert));\nreturn { json: alert };"
+      }
+    },
+    {
+      "id": "if-alert-configured",
+      "name": "Error Alert Webhook Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 300],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.hasAlertWebhook }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "send-alert",
+      "name": "Dispatch Failure Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ERROR_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `[LendLoop n8n ERROR] Workflow \"${$json.workflowName}\" failed at node \"${$json.failedNode}\" (exec ${$json.executionId}): ${$json.message}` }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Workflow Error Trigger": {
+      "main": [[{ "node": "Format Sanitized Alert (No Secrets)", "type": "main", "index": 0 }]]
+    },
+    "Format Sanitized Alert (No Secrets)": {
+      "main": [[{ "node": "Error Alert Webhook Configured?", "type": "main", "index": 0 }]]
+    },
+    "Error Alert Webhook Configured?": {
+      "main": [
+        [{ "node": "Dispatch Failure Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  }
+}
